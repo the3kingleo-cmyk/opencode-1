@@ -86,6 +86,16 @@ to assist developers in writing, debugging, and understanding code directly from
 		if err != nil {
 			return err
 		}
+		yolo, _ := cmd.Flags().GetBool("yolo")
+		if skip, _ := cmd.Flags().GetBool("dangerously-skip-permissions"); skip {
+			yolo = true
+		}
+		if yolo {
+			config.SetAutoApprove(true)
+		}
+		if config.AutoApprove() {
+			fmt.Fprintln(os.Stderr, "WARNING: permission prompts are disabled (--yolo / autoApprove). The agent can edit files and run commands without asking.")
+		}
 
 		// Connect DB, this will also run migrations
 		conn, err := db.Connect()
@@ -293,6 +303,8 @@ func init() {
 	rootCmd.Flags().BoolP("version", "v", false, "Version")
 	rootCmd.Flags().BoolP("debug", "d", false, "Debug")
 	rootCmd.Flags().StringP("cwd", "c", "", "Current working directory")
+	rootCmd.Flags().Bool("yolo", false, "Skip all permission prompts (unattended use; risky)")
+	rootCmd.Flags().Bool("dangerously-skip-permissions", false, "Alias of --yolo")
 	rootCmd.Flags().StringP("prompt", "p", "", "Prompt to run in non-interactive mode")
 
 	// Add format flag with validation logic

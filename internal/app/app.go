@@ -37,6 +37,7 @@ type App struct {
 	watcherCancelFuncs []context.CancelFunc
 	cancelFuncsMutex   sync.Mutex
 	watcherWG          sync.WaitGroup
+	shutdownOnce       sync.Once
 }
 
 func New(ctx context.Context, conn *sql.DB) (*App, error) {
@@ -162,6 +163,11 @@ func (a *App) RunNonInteractive(ctx context.Context, prompt string, outputFormat
 
 // Shutdown performs a clean shutdown of the application
 func (app *App) Shutdown() {
+	// It is called from both a defer and the TUI cleanup; run the body once.
+	app.shutdownOnce.Do(app.shutdown)
+}
+
+func (app *App) shutdown() {
 	// Cancel all watcher goroutines
 	app.cancelFuncsMutex.Lock()
 	for _, cancel := range app.watcherCancelFuncs {

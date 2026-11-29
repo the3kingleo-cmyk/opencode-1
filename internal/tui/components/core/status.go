@@ -107,7 +107,10 @@ func formatTokensAndCost(tokens, contextWindow int64, cost float64) string {
 	// Format cost with $ symbol and 2 decimal places
 	formattedCost := fmt.Sprintf("$%.2f", cost)
 
-	percentage := (float64(tokens) / float64(contextWindow)) * 100
+	percentage := 0.0
+	if contextWindow > 0 {
+		percentage = (float64(tokens) / float64(contextWindow)) * 100
+	}
 	if percentage > 80 {
 		// add the warning icon and percentage
 		formattedTokens = fmt.Sprintf("%s(%d%%)", styles.WarningIcon, int(percentage))
@@ -127,11 +130,15 @@ func (m statusCmp) View() string {
 	tokenInfoWidth := 0
 	if m.session.ID != "" {
 		totalTokens := m.session.PromptTokens + m.session.CompletionTokens
-		tokens := formatTokensAndCost(totalTokens, model.ContextWindow, m.session.Cost)
+		window := models.EffectiveContextWindow(model)
+		tokens := formatTokensAndCost(totalTokens, window, m.session.Cost)
 		tokensStyle := styles.Padded().
 			Background(t.Text()).
 			Foreground(t.BackgroundSecondary())
-		percentage := (float64(totalTokens) / float64(model.ContextWindow)) * 100
+		percentage := 0.0
+		if window > 0 {
+			percentage = (float64(totalTokens) / float64(window)) * 100
+		}
 		if percentage > 80 {
 			tokensStyle = tokensStyle.Background(t.Warning())
 		}
