@@ -3,8 +3,8 @@ package provider
 import (
 	"context"
 	"fmt"
-	"os"
 
+	"github.com/opencode-ai/opencode/internal/config"
 	"github.com/opencode-ai/opencode/internal/llm/models"
 	"github.com/opencode-ai/opencode/internal/llm/tools"
 	"github.com/opencode-ai/opencode/internal/message"
@@ -100,6 +100,10 @@ func NewProvider(providerName models.ModelProvider, opts ...ProviderClientOption
 			client:  newAnthropicClient(clientOptions),
 		}, nil
 	case models.ProviderOpenAI:
+		if cfg := config.Get(); cfg != nil && cfg.Providers[models.ProviderOpenAI].BaseURL != "" {
+			clientOptions.openaiOptions = append(clientOptions.openaiOptions,
+				WithOpenAIBaseURL(cfg.Providers[models.ProviderOpenAI].BaseURL))
+		}
 		return &baseProvider[OpenAIClient]{
 			options: clientOptions,
 			client:  newOpenAIClient(clientOptions),
@@ -153,16 +157,30 @@ func NewProvider(providerName models.ModelProvider, opts ...ProviderClientOption
 			client:  newOpenAIClient(clientOptions),
 		}, nil
 	case models.ProviderLocal:
+		baseURL := ""
+		if cfg := config.Get(); cfg != nil {
+			baseURL = cfg.Providers[models.ProviderLocal].BaseURL
+		}
+		if baseURL == "" {
+			if endpoint := models.LocalEnvEndpoint(); endpoint != "" {
+				if normalized, err := models.NormalizeLocalBaseURL(endpoint); err == nil {
+					baseURL = normalized
+				}
+			}
+		}
+		if baseURL == "" {
+			return nil, fmt.Errorf("local provider has no server address: set LOCAL_ENDPOINT (e.g. http://127.0.0.1:11434/v1) or providers.local.baseURL in .opencode.json")
+		}
 		clientOptions.openaiOptions = append(clientOptions.openaiOptions,
-			WithOpenAIBaseURL(os.Getenv("LOCAL_ENDPOINT")),
+			WithOpenAIBaseURL(baseURL),
+			WithOpenAILocal(),
 		)
 		return &baseProvider[OpenAIClient]{
 			options: clientOptions,
 			client:  newOpenAIClient(clientOptions),
 		}, nil
 	case models.ProviderMock:
-		// TODO: implement mock client for test
-		panic("not implemented")
+		return nil, fmt.Errorf("mock provider is not implemented")
 	}
 	return nil, fmt.Errorf("provider not supported: %s", providerName)
 }
@@ -175,7 +193,7 @@ func (p *baseProvider[C]) cleanMessages(messages []message.Message) (cleaned []m
 		}
 		cleaned = append(cleaned, msg)
 	}
-	return
+	return sanitizeToolPairs(cleaned)
 }
 
 func (p *baseProvider[C]) SendMessages(ctx context.Context, messages []message.Message, tools []tools.BaseTool) (*ProviderResponse, error) {
