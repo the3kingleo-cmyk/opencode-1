@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"unicode/utf8"
 
 	"github.com/opencode-ai/opencode/internal/config"
 	"github.com/opencode-ai/opencode/internal/llm/models"
@@ -31,6 +31,7 @@ func GetAgentPrompt(agentName config.AgentName, provider models.ModelProvider) s
 		// Add context from project-specific instruction files if they exist
 		contextContent := getContextFromPaths()
 		logging.Debug("Context content", "Context", contextContent)
+		contextContent = capProjectContext(contextContent, provider)
 		if contextContent != "" {
 			return fmt.Sprintf("%s\n\n# Project-Specific Context\n Make sure to follow the instructions in the context below\n%s", basePrompt, contextContent)
 		}
@@ -38,93 +39,97 @@ func GetAgentPrompt(agentName config.AgentName, provider models.ModelProvider) s
 	return basePrompt
 }
 
-var (
-	onceContext    sync.Once
-	contextContent string
+// Project instruction files are pasted into every request, so they must not
+// be allowed to eat the whole context window.
+const (
+	maxProjectContextChars      = 60000
+	maxLocalProjectContextChars = 6000
 )
 
+func capProjectContext(content string, provider models.ModelProvider) string {
+	limit := maxProjectContextChars
+	if provider == models.ProviderLocal {
+		limit = maxLocalProjectContextChars
+		// Allow more for big windows: about 1/8 of the window at 3 bytes/token.
+		if cfg := config.Get(); cfg != nil {
+			if w := localContextWindow(cfg); w > 0 {
+				limit = max(limit, min(int(w)*3/8, 30000))
+			}
+		}
+	}
+	if len(content) <= limit {
+		return content
+	}
+	// Keep the start (the main instructions) and the end: learnings are
+	// appended to the end of the memory file, so the newest notes live there.
+	head, tail := limit/3, limit-limit/3
+	h := content[:head]
+	for len(h) > 0 && !utf8.ValidString(h) {
+		h = h[:len(h)-1]
+	}
+	t := content[len(content)-tail:]
+	for len(t) > 0 && !utf8.ValidString(t) {
+		t = t[1:]
+	}
+	return h + "\n\n[... middle of the project instructions cut to fit the context window ...]\n\n" + t
+}
+
+func localContextWindow(cfg *config.Config) int64 {
+	if ac, ok := cfg.Agents[config.AgentCoder]; ok {
+		if m, ok := models.SupportedModels[ac.Model]; ok {
+			return models.EffectiveContextWindow(m)
+		}
+	}
+	return 0
+}
+
+// getContextFromPaths reads the project memory/instruction files (OpenCode.md,
+// CLAUDE.md, AGENTS.md, ...). It is read each time an agent is created.
 func getContextFromPaths() string {
-	onceContext.Do(func() {
-		var (
-			cfg          = config.Get()
-			workDir      = cfg.WorkingDir
-			contextPaths = cfg.ContextPaths
-		)
-
-		contextContent = processContextPaths(workDir, contextPaths)
-	})
-
-	return contextContent
+	cfg := config.Get()
+	return processContextPaths(cfg.WorkingDir, cfg.ContextPaths)
 }
 
 func processContextPaths(workDir string, paths []string) string {
-	var (
-		wg       sync.WaitGroup
-		resultCh = make(chan string)
-	)
-
-	// Track processed files to avoid duplicates
-	processedFiles := make(map[string]bool)
-	var processedMutex sync.Mutex
-
-	for _, path := range paths {
-		wg.Add(1)
-		go func(p string) {
-			defer wg.Done()
-
-			if strings.HasSuffix(p, "/") {
-				filepath.WalkDir(filepath.Join(workDir, p), func(path string, d os.DirEntry, err error) error {
-					if err != nil {
-						return err
-					}
-					if !d.IsDir() {
-						// Check if we've already processed this file (case-insensitive)
-						processedMutex.Lock()
-						lowerPath := strings.ToLower(path)
-						if !processedFiles[lowerPath] {
-							processedFiles[lowerPath] = true
-							processedMutex.Unlock()
-
-							if result := processFile(path); result != "" {
-								resultCh <- result
-							}
-						} else {
-							processedMutex.Unlock()
-						}
-					}
-					return nil
-				})
-			} else {
-				fullPath := filepath.Join(workDir, p)
-
-				// Check if we've already processed this file (case-insensitive)
-				processedMutex.Lock()
-				lowerPath := strings.ToLower(fullPath)
-				if !processedFiles[lowerPath] {
-					processedFiles[lowerPath] = true
-					processedMutex.Unlock()
-
-					result := processFile(fullPath)
-					if result != "" {
-						resultCh <- result
-					}
-				} else {
-					processedMutex.Unlock()
-				}
+	// Skip files already added. Compared by identity (os.SameFile), not by
+	// lower-cased name: on Linux "opencode.md" and "OpenCode.md" are different
+	// files, and a missing "opencode.md" must not hide an existing "OpenCode.md"
+	// (it used to, so the project memory was often silently not loaded).
+	var seen []os.FileInfo
+	var results []string
+	add := func(path string) {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return
+		}
+		for _, o := range seen {
+			if os.SameFile(o, info) {
+				return
 			}
-		}(path)
+		}
+		if result := processFile(path); result != "" {
+			seen = append(seen, info)
+			results = append(results, result)
+		}
 	}
 
-	go func() {
-		wg.Wait()
-		close(resultCh)
-	}()
-
-	results := make([]string, 0)
-	for result := range resultCh {
-		results = append(results, result)
+	// Sequential on purpose: the order of the configured paths is the order
+	// in the prompt, so results do not change from run to run.
+	for _, p := range paths {
+		if strings.HasSuffix(p, "/") {
+			filepath.WalkDir(filepath.Join(workDir, p), func(path string, d os.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if !d.IsDir() {
+					add(path)
+				}
+				return nil
+			})
+		} else {
+			add(filepath.Join(workDir, p))
+		}
 	}
-
 	return strings.Join(results, "\n")
 }
 

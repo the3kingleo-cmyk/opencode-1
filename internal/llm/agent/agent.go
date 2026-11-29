@@ -12,6 +12,7 @@ import (
 	"github.com/opencode-ai/opencode/internal/llm/models"
 	"github.com/opencode-ai/opencode/internal/llm/prompt"
 	"github.com/opencode-ai/opencode/internal/llm/provider"
+	"github.com/opencode-ai/opencode/internal/llm/tokens"
 	"github.com/opencode-ai/opencode/internal/llm/tools"
 	"github.com/opencode-ai/opencode/internal/logging"
 	"github.com/opencode-ai/opencode/internal/message"
@@ -58,8 +59,12 @@ type Service interface {
 
 type agent struct {
 	*pubsub.Broker[AgentEvent]
-	sessions session.Service
-	messages message.Service
+	name         config.AgentName
+	systemTokens int64
+	warnedTiny   bool
+	ctxMgr       contextManager
+	sessions     session.Service
+	messages     message.Service
 
 	tools    []tools.BaseTool
 	provider provider.Provider
@@ -85,18 +90,29 @@ func NewAgent(
 	if agentName == config.AgentCoder {
 		titleProvider, err = createAgentProvider(config.AgentTitle)
 		if err != nil {
-			return nil, err
+			if agentProvider.Model().Provider != models.ProviderLocal {
+				return nil, err
+			}
+			// e.g. the title agent still points at a cloud model with no
+			// API key: use the local model instead of refusing to start.
+			logging.Warn("title agent unavailable, using the local model", "error", err)
+			titleProvider = agentProvider
 		}
 	}
 	var summarizeProvider provider.Provider
 	if agentName == config.AgentCoder {
 		summarizeProvider, err = createAgentProvider(config.AgentSummarizer)
 		if err != nil {
-			return nil, err
+			if agentProvider.Model().Provider != models.ProviderLocal {
+				return nil, err
+			}
+			logging.Warn("summarizer agent unavailable, using the local model", "error", err)
+			summarizeProvider = agentProvider
 		}
 	}
 
 	agent := &agent{
+		name:              agentName,
 		Broker:            pubsub.NewBroker[AgentEvent](),
 		provider:          agentProvider,
 		messages:          messages,
@@ -107,7 +123,12 @@ func NewAgent(
 		activeRequests:    sync.Map{},
 	}
 
+	agent.systemTokens = agent.computeSystemTokens()
 	return agent, nil
+}
+
+func (a *agent) computeSystemTokens() int64 {
+	return tokens.Estimate(prompt.GetAgentPrompt(a.name, a.provider.Model().Provider))
 }
 
 func (a *agent) Model() models.Model {
@@ -157,6 +178,21 @@ func (a *agent) generateTitle(ctx context.Context, sessionID string, content str
 	}
 	if a.titleProvider == nil {
 		return nil
+	}
+	if a.titleProvider.Model().Provider == models.ProviderLocal {
+		// A local server usually runs one request at a time: do not make the
+		// user's real request wait for a title. Use the prompt itself.
+		session, err := a.sessions.Get(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		title := strings.TrimSpace(strings.ReplaceAll(content, "\n", " "))
+		if r := []rune(title); len(r) > 60 {
+			title = string(r[:60]) + "..."
+		}
+		session.Title = title
+		_, err = a.sessions.Save(ctx, session)
+		return err
 	}
 	session, err := a.sessions.Get(ctx, sessionID)
 	if err != nil {
@@ -273,6 +309,9 @@ func (a *agent) processGeneration(ctx context.Context, sessionID, content string
 	// Append the new user message to the conversation history.
 	msgHistory := append(msgs, userMsg)
 
+	overflowRetries := 0
+	nudges := 0 // consecutive "please continue" repairs; bounded so a stuck model cannot loop forever
+	local := a.provider.Model().Provider == models.ProviderLocal
 	for {
 		// Check for cancellation before each iteration
 		select {
@@ -281,15 +320,37 @@ func (a *agent) processGeneration(ctx context.Context, sessionID, content string
 		default:
 			// Continue processing
 		}
-		agentMessage, toolResults, err := a.streamAndHandleEvents(ctx, sessionID, msgHistory)
+		a.probeLocalContext(ctx)
+		shrink := []float64{1, 0.6, 0.35}[overflowRetries]
+		history := a.fitHistory(ctx, sessionID, msgHistory, shrink)
+		agentMessage, toolResults, err := a.streamAndHandleEvents(ctx, sessionID, history)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				agentMessage.AddFinish(message.FinishReasonCanceled)
 				a.messages.Update(context.Background(), agentMessage)
 				return a.err(ErrRequestCancelled)
 			}
+			if provider.IsContextLengthError(err) {
+				if overflowRetries < 2 {
+					overflowRetries++
+					logging.WarnPersist("The model rejected the request as too long; shrinking the conversation and retrying...")
+					a.refreshLocalContext(ctx)
+					continue
+				}
+				return a.err(fmt.Errorf("the conversation does not fit into the model's context window (%d tokens) even after summarizing. Start a new session, or raise contextWindow for this model (see README): %w",
+					models.EffectiveContextWindow(a.provider.Model()), err))
+			}
+			if local && errors.Is(err, provider.ErrEmptyReply) && nudges < maxNudges {
+				// The model "thought" and stopped, or its tool call was lost.
+				// Ask it once or twice to carry on instead of ending the task.
+				nudges++
+				logging.WarnPersist("The model gave no answer; asking it to continue...")
+				msgHistory = append(msgHistory, textMessage(message.User, nudgeEmpty))
+				continue
+			}
 			return a.err(fmt.Errorf("failed to process events: %w", err))
 		}
+		overflowRetries = 0
 		if cfg.Debug {
 			seqId := (len(msgHistory) + 1) / 2
 			toolResultFilepath := logging.WriteToolResultsJson(sessionID, seqId, toolResults)
@@ -300,7 +361,16 @@ func (a *agent) processGeneration(ctx context.Context, sessionID, content string
 		if (agentMessage.FinishReason() == message.FinishReasonToolUse) && toolResults != nil {
 			// We are not done, we need to respond with the tool response
 			msgHistory = append(msgHistory, agentMessage, *toolResults)
+			nudges = 0
 			continue
+		}
+		if local && nudges < maxNudges {
+			if nudge := unfinishedNudge(agentMessage); nudge != "" {
+				nudges++
+				logging.WarnPersist("The reply looks unfinished; asking the model to continue...")
+				msgHistory = append(msgHistory, agentMessage, textMessage(message.User, nudge))
+				continue
+			}
 		}
 		return AgentEvent{
 			Type:    AgentEventTypeResponse,
@@ -321,6 +391,7 @@ func (a *agent) createUserMessage(ctx context.Context, sessionID, content string
 
 func (a *agent) streamAndHandleEvents(ctx context.Context, sessionID string, msgHistory []message.Message) (message.Message, *message.Message, error) {
 	ctx = context.WithValue(ctx, tools.SessionIDContextKey, sessionID)
+	sentEstimate := estimateMessages(msgHistory) + a.systemTokens + estimateTools(a.tools, a.provider.Model().Provider == models.ProviderLocal)
 	eventChan := a.provider.StreamResponse(ctx, msgHistory, a.tools)
 
 	assistantMsg, err := a.messages.Create(ctx, sessionID, message.CreateMessageParams{
@@ -337,6 +408,9 @@ func (a *agent) streamAndHandleEvents(ctx context.Context, sessionID string, msg
 
 	// Process each event in the stream.
 	for event := range eventChan {
+		if event.Type == provider.EventComplete && event.Response != nil {
+			a.checkTruncation(ctx, sentEstimate, event.Response.Usage)
+		}
 		if processErr := a.processEvent(ctx, sessionID, &assistantMsg, event); processErr != nil {
 			a.finishMessage(ctx, &assistantMsg, message.FinishReasonCanceled)
 			return assistantMsg, nil, processErr
@@ -387,11 +461,18 @@ func (a *agent) streamAndHandleEvents(ctx context.Context, sessionID string, msg
 				}
 				continue
 			}
-			toolResult, toolErr := tool.Run(ctx, tools.ToolCall{
+			toolResult, toolErr := runToolSafely(ctx, tool, tools.ToolCall{
 				ID:    toolCall.ID,
 				Name:  toolCall.Name,
 				Input: toolCall.Input,
 			})
+			if toolErr != nil && !errors.Is(toolErr, permission.ErrorPermissionDenied) {
+				if errors.Is(toolErr, context.Canceled) {
+					toolResult = tools.NewTextErrorResponse("Tool execution canceled")
+				} else {
+					toolResult = tools.NewTextErrorResponse(fmt.Sprintf("Tool %s failed: %v", toolCall.Name, toolErr))
+				}
+			}
 			if toolErr != nil {
 				if errors.Is(toolErr, permission.ErrorPermissionDenied) {
 					toolResults[i] = message.ToolResult{
@@ -412,7 +493,8 @@ func (a *agent) streamAndHandleEvents(ctx context.Context, sessionID string, msg
 			}
 			toolResults[i] = message.ToolResult{
 				ToolCallID: toolCall.ID,
-				Content:    toolResult.Content,
+				Name:       toolCall.Name,
+				Content:    truncateMiddle(toolResult.Content, maxToolResultChars(models.EffectiveContextWindow(a.provider.Model()))),
 				Metadata:   toolResult.Metadata,
 				IsError:    toolResult.IsError,
 			}
@@ -477,7 +559,9 @@ func (a *agent) processEvent(ctx context.Context, sessionID string, assistantMsg
 			logging.InfoPersist(fmt.Sprintf("Event processing canceled for session: %s", sessionID))
 			return context.Canceled
 		}
-		logging.ErrorPersist(event.Error.Error())
+		if !errors.Is(event.Error, provider.ErrEmptyReply) {
+			logging.ErrorPersist(event.Error.Error())
+		}
 		return event.Error
 	case provider.EventComplete:
 		assistantMsg.SetToolCalls(event.Response.ToolCalls)
@@ -528,6 +612,8 @@ func (a *agent) Update(agentName config.AgentName, modelID models.ModelID) (mode
 	}
 
 	a.provider = provider
+	a.systemTokens = a.computeSystemTokens()
+	a.warnedTiny = false
 
 	return a.provider.Model(), nil
 }
@@ -586,17 +672,15 @@ func (a *agent) Summarize(ctx context.Context, sessionID string) error {
 		}
 		a.Publish(pubsub.CreatedEvent, event)
 
-		// Add a system message to guide the summarization
-		summarizePrompt := "Provide a detailed but concise summary of our conversation above. Focus on information that would be helpful for continuing the conversation, including what we did, what we're doing, which files we're working on, and what we're going to do next."
-
-		// Create a new message with the summarize prompt
-		promptMsg := message.Message{
-			Role:  message.User,
-			Parts: []message.ContentPart{message.TextContent{Text: summarizePrompt}},
+		// Only messages after a previous summary are still "live" context.
+		if oldSess, gerr := a.sessions.Get(summarizeCtx, sessionID); gerr == nil && oldSess.SummaryMessageID != "" {
+			for i, m := range msgs {
+				if m.ID == oldSess.SummaryMessageID {
+					msgs = msgs[i:]
+					break
+				}
+			}
 		}
-
-		// Append the prompt to the messages
-		msgsWithPrompt := append(msgs, promptMsg)
 
 		event = AgentEvent{
 			Type:     AgentEventTypeSummarize,
@@ -605,12 +689,10 @@ func (a *agent) Summarize(ctx context.Context, sessionID string) error {
 
 		a.Publish(pubsub.CreatedEvent, event)
 
-		// Send the messages to the summarize provider
-		response, err := a.summarizeProvider.SendMessages(
-			summarizeCtx,
-			msgsWithPrompt,
-			make([]tools.BaseTool, 0),
-		)
+		// The transcript is cut to fit the summarizer's own context window,
+		// so summarizing a session that is already too long cannot fail.
+		summaryText, err := a.summarizeMessages(summarizeCtx, msgs, 8000)
+		response := &provider.ProviderResponse{Content: summaryText}
 		if err != nil {
 			event = AgentEvent{
 				Type:  AgentEventTypeError,
@@ -738,6 +820,10 @@ func createAgentProvider(agentName config.AgentName) (provider.Provider, error) 
 				provider.WithReasoningEffort(agentConfig.ReasoningEffort),
 			),
 		)
+	} else if model.Provider == models.ProviderLocal {
+		if providerCfg.DisableThinking {
+			opts = append(opts, provider.WithOpenAIOptions(provider.WithOpenAIDisableThinking()))
+		}
 	} else if model.Provider == models.ProviderAnthropic && model.CanReason && agentName == config.AgentCoder {
 		opts = append(
 			opts,
@@ -755,4 +841,17 @@ func createAgentProvider(agentName config.AgentName) (provider.Provider, error) 
 	}
 
 	return agentProvider, nil
+}
+
+// runToolSafely runs a tool and turns a panic inside it into an error result
+// instead of crashing the whole program.
+func runToolSafely(ctx context.Context, tool tools.BaseTool, call tools.ToolCall) (resp tools.ToolResponse, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logging.ErrorPersist(fmt.Sprintf("Panic in tool %s: %v", call.Name, r))
+			resp = tools.NewTextErrorResponse(fmt.Sprintf("Tool %s crashed: %v", call.Name, r))
+			err = nil
+		}
+	}()
+	return tool.Run(ctx, call)
 }
