@@ -352,6 +352,9 @@ func (c *copilotClient) send(ctx context.Context, messages []message.Message, to
 			return nil, retryErr
 		}
 
+		if len(copilotResponse.Choices) == 0 {
+			return nil, fmt.Errorf("the server returned an empty response (no choices)")
+		}
 		content := ""
 		if copilotResponse.Choices[0].Message.Content != "" {
 			content = copilotResponse.Choices[0].Message.Content
@@ -473,7 +476,9 @@ func (c *copilotClient) stream(ctx context.Context, messages []message.Message, 
 						}
 						if choice.FinishReason == "tool_calls" {
 							msgToolCalls = append(msgToolCalls, currentToolCall)
-							acc.ChatCompletion.Choices[0].Message.ToolCalls = msgToolCalls
+							if len(acc.ChatCompletion.Choices) > 0 {
+								acc.ChatCompletion.Choices[0].Message.ToolCalls = msgToolCalls
+							}
 						}
 					}
 				}
@@ -486,6 +491,11 @@ func (c *copilotClient) stream(ctx context.Context, messages []message.Message, 
 					logging.Debug("Chat completion response", "filepath", respFilepath)
 				}
 				// Stream completed successfully
+				if len(acc.ChatCompletion.Choices) == 0 {
+					eventChan <- ProviderEvent{Type: EventError, Error: fmt.Errorf("the server returned an empty response (no choices)")}
+					close(eventChan)
+					return
+				}
 				finishReason := c.finishReason(string(acc.ChatCompletion.Choices[0].FinishReason))
 				if len(acc.ChatCompletion.Choices[0].Message.ToolCalls) > 0 {
 					toolCalls = append(toolCalls, c.toolCalls(acc.ChatCompletion)...)
@@ -668,4 +678,3 @@ func WithCopilotBearerToken(bearerToken string) CopilotOption {
 		options.bearerToken = bearerToken
 	}
 }
-

@@ -203,6 +203,62 @@ This is useful if you want to use a different shell than your default system she
 }
 ```
 
+## Run on a VPS with a local model (Ollama)
+
+Short version (Linux, no cloud account, works over SSH):
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh     # installs and starts Ollama
+ollama pull qwen3:27b                             # any model name works
+CGO_ENABLED=0 go build -o opencode .              # build this repo
+OLLAMA_HOST=127.0.0.1 LOCAL_MODEL=qwen3:27b LOCAL_CONTEXT_WINDOW=32768 ./opencode
+```
+
+Headless / scripts: `./opencode -p "fix the failing tests" -q`.
+
+Environment variables (all optional; `LOCAL_ENDPOINT` or `OLLAMA_HOST` turns the local provider on):
+
+| Variable | Meaning |
+| --- | --- |
+| `LOCAL_ENDPOINT` | OpenAI-compatible server, e.g. `http://127.0.0.1:8080` (vLLM, llama.cpp, LM Studio, Ollama). `/v1` is added for you. |
+| `OLLAMA_HOST` | Same, for Ollama (`host` or `host:port`, default port 11434). |
+| `LOCAL_MODEL` | Model name exactly as the server lists it (`qwen3:27b`, `hf.co/user/model:Q4_K_M`, ...). Any name works. If unset, the first model the server lists is used. |
+| `LOCAL_CONTEXT_WINDOW` | Context size in tokens. Default: detected from the server, else 8192. |
+| `LOCAL_MAX_TOKENS` | Max reply tokens. |
+| `LOCAL_TOOLS=false` | Never send tool definitions (for models without tool support). |
+| `LOCAL_API_KEY` | Only if your server needs a key. |
+
+Example `.opencode.json` for a Qwen 27B model, with a smaller 9B for the helper agents:
+
+```json
+{
+  "providers": {
+    "local": {
+      "baseURL": "http://127.0.0.1:11434",
+      "disableThinking": false,
+      "models": [
+        { "id": "qwen3:27b", "contextWindow": 32768, "maxTokens": 4096 },
+        { "id": "qwen3:9b", "contextWindow": 16384 }
+      ]
+    }
+  },
+  "agents": {
+    "coder": { "model": "local.qwen3:27b", "maxTokens": 4096 },
+    "task": { "model": "local.qwen3:27b" },
+    "summarizer": { "model": "local.qwen3:9b" },
+    "title": { "model": "local.qwen3:9b" }
+  },
+  "autoCompact": true
+}
+```
+
+- **Context length.** Ollama silently cuts prompts to its `num_ctx` (often 2048-4096) even when the model supports 32k+. For every model with a `contextWindow`, opencode creates a derived Ollama model (`qwen3:27b-oc32768`, same weights, no re-download) with that `num_ctx`. Opt out with `"noOllamaNumCtx": true`, or set `OLLAMA_CONTEXT_LENGTH=32768` on the Ollama server instead. A larger window needs more RAM/VRAM.
+- **Context overflow.** Tool results are capped to a share of the window, old tool output is shrunk, then older messages are summarized by the summarizer agent (the local model by default) and the summary is carried forward. If the server still says "too long", opencode retries with a smaller budget and then shows a clear error.
+- **Qwen.** `<think>...</think>` and `reasoning_content` are shown as thinking, never mixed into answers (`"disableThinking": true` turns thinking off). Tool calls work in the server's native format, and as Qwen text (`<tool_call>` JSON/XML) when the server does not parse them; if the model cannot call tools at all, opencode falls back to plain chat.
+- **Keeps going.** If a local model stops after thinking, after an unparsable tool call, or at the output limit, opencode asks it (up to twice) to continue instead of ending the task.
+- **Memory.** `OpenCode.md` (also `CLAUDE.md`, `AGENTS.md`, `.cursorrules`) in the project directory is loaded into every session; the agent appends lasting notes to it. Sessions are stored in `.opencode/opencode.db` and resume after a restart.
+- **Unattended mode (risky).** `./opencode --yolo` (or `OPENCODE_YOLO=1`, or `"autoApprove": true`) skips all permission prompts: the agent can run any command and edit any file without asking.
+
 ## Supported AI Models
 
 OpenCode supports a variety of AI models from different providers:
