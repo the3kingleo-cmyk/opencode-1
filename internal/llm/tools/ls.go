@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/opencode-ai/opencode/internal/config"
@@ -128,62 +129,57 @@ func (l *lsTool) Run(ctx context.Context, call ToolCall) (ToolResponse, error) {
 	), nil
 }
 
+// listDirectory lists initialPath breadth first, so the limit cuts off the
+// deepest entries rather than whole top-level directories that happen to sort
+// late.
 func listDirectory(initialPath string, ignorePatterns []string, limit int) ([]string, bool, error) {
 	var results []string
 	truncated := false
-
-	err := filepath.Walk(initialPath, func(path string, info os.FileInfo, err error) error {
+	queue := []string{initialPath}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return nil // Skip files we don't have permission to access
-		}
-
-		if shouldSkip(path, ignorePatterns) {
-			if info.IsDir() {
-				return filepath.SkipDir
+			if dir == initialPath {
+				return nil, false, err
 			}
-			return nil
+			continue // unreadable directory: skip it
 		}
-
-		if path != initialPath {
-			if info.IsDir() {
-				path = path + string(filepath.Separator)
+		for _, e := range entries {
+			path := filepath.Join(dir, e.Name())
+			isDir := e.IsDir()
+			if shouldSkip(path, ignorePatterns) {
+				continue
 			}
-			results = append(results, path)
+			if len(results) >= limit {
+				truncated = true
+				break
+			}
+			if isDir {
+				results = append(results, path+string(filepath.Separator))
+				queue = append(queue, path)
+			} else {
+				results = append(results, path)
+			}
 		}
-
-		if len(results) >= limit {
-			truncated = true
-			return filepath.SkipAll
+		if truncated {
+			break
 		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, truncated, err
 	}
-
+	sort.Strings(results)
 	return results, truncated, nil
 }
 
 func shouldSkip(path string, ignorePatterns []string) bool {
 	base := filepath.Base(path)
 
-	if base != "." && strings.HasPrefix(base, ".") {
-		return true
-	}
-
 	commonIgnored := []string{
 		"__pycache__",
 		"node_modules",
-		"dist",
-		"build",
-		"target",
-		"vendor",
-		"bin",
-		"obj",
 		".git",
+		".opencode",
 		".idea",
-		".vscode",
 		".DS_Store",
 		"*.pyc",
 		"*.pyo",

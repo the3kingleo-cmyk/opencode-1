@@ -141,6 +141,9 @@ func (g *grepTool) Run(ctx context.Context, call ToolCall) (ToolResponse, error)
 	if searchPath == "" {
 		searchPath = config.WorkingDirectory()
 	}
+	if !filepath.IsAbs(searchPath) {
+		searchPath = filepath.Join(config.WorkingDirectory(), searchPath)
+	}
 
 	matches, truncated, err := searchFiles(searchPattern, searchPath, params.Include, 100)
 	if err != nil {
@@ -210,12 +213,18 @@ func searchWithRipgrep(pattern, path, include string) ([]grepMatch, error) {
 		return nil, fmt.Errorf("ripgrep not found: %w", err)
 	}
 
-	// Use -n to show line numbers and include the matched line
-	args := []string{"-H", "-n", pattern}
+	// -e keeps patterns that start with "-" from being read as flags; --hidden
+	// searches dotfiles (.github, .env.example, ...) except the VCS/tool dirs
+	// excluded below; --max-columns keeps minified one-line files from
+	// flooding the output.
+	args := []string{"-H", "-n", "--hidden", "--max-columns", "400", "--max-columns-preview", "--max-count", "50"}
 	if include != "" {
 		args = append(args, "--glob", include)
 	}
-	args = append(args, path)
+	for _, d := range []string{".git", ".opencode", "node_modules"} {
+		args = append(args, "--glob", "!**/"+d+"/**")
+	}
+	args = append(args, "-e", pattern, "--", path)
 
 	cmd := exec.Command("rg", args...)
 	output, err := cmd.Output()
@@ -289,7 +298,7 @@ func searchFilesWithRegex(pattern, rootPath, include string) ([]grepMatch, error
 			return nil // Skip directories
 		}
 
-		if fileutil.SkipHidden(path) {
+		if rel, rerr := filepath.Rel(rootPath, path); rerr == nil && fileutil.SkipHidden(rel) {
 			return nil
 		}
 
@@ -332,11 +341,15 @@ func fileContainsPattern(filePath string, pattern *regexp.Regexp) (bool, int, st
 	defer file.Close()
 
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
 		line := scanner.Text()
 		if pattern.MatchString(line) {
+			if len(line) > 400 {
+				line = line[:400] + "..."
+			}
 			return true, lineNum, line, nil
 		}
 	}

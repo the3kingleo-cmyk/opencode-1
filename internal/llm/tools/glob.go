@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -101,6 +102,12 @@ func (g *globTool) Run(ctx context.Context, call ToolCall) (ToolResponse, error)
 	if searchPath == "" {
 		searchPath = config.WorkingDirectory()
 	}
+	if !filepath.IsAbs(searchPath) {
+		searchPath = filepath.Join(config.WorkingDirectory(), searchPath)
+	}
+	if st, err := os.Stat(searchPath); err != nil || !st.IsDir() {
+		return NewTextErrorResponse(fmt.Sprintf("path is not a directory: %s", searchPath)), nil
+	}
 
 	files, truncated, err := globFiles(params.Pattern, searchPath, 100)
 	if err != nil {
@@ -158,7 +165,7 @@ func runRipgrep(cmd *exec.Cmd, searchRoot string, limit int) ([]string, error) {
 		if !filepath.IsAbs(absPath) {
 			absPath = filepath.Join(searchRoot, absPath)
 		}
-		if fileutil.SkipHidden(absPath) {
+		if rel, rerr := filepath.Rel(searchRoot, absPath); rerr == nil && fileutil.SkipHidden(rel) {
 			continue
 		}
 		matches = append(matches, absPath)

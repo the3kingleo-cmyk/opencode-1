@@ -139,21 +139,17 @@ func (e *editTool) Run(ctx context.Context, call ToolCall) (ToolResponse, error)
 	var response ToolResponse
 	var err error
 
-	if params.OldString == "" {
+	// Exactly one of create / delete / replace runs. (Previously a successful
+	// create or delete fell through into the next branch and reported a bogus
+	// error such as "old_string not found" for an edit that had worked.)
+	switch {
+	case params.OldString == "":
 		response, err = e.createNewFile(ctx, params.FilePath, params.NewString)
-		if err != nil {
-			return response, err
-		}
-	}
-
-	if params.NewString == "" {
+	case params.NewString == "":
 		response, err = e.deleteContent(ctx, params.FilePath, params.OldString)
-		if err != nil {
-			return response, err
-		}
+	default:
+		response, err = e.replaceContent(ctx, params.FilePath, params.OldString, params.NewString)
 	}
-
-	response, err = e.replaceContent(ctx, params.FilePath, params.OldString, params.NewString)
 	if err != nil {
 		return response, err
 	}
