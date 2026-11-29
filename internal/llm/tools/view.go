@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/opencode-ai/opencode/internal/config"
 	"github.com/opencode-ai/opencode/internal/logging"
@@ -31,11 +33,15 @@ type ViewResponseMetadata struct {
 }
 
 const (
-	ViewToolName     = "view"
-	MaxReadSize      = 250 * 1024
-	DefaultReadLimit = 2000
-	MaxLineLength    = 2000
-	viewDescription  = `File viewing tool that reads and displays the contents of files with line numbers, allowing you to examine code, logs, or text data.
+	ViewToolName    = "view"
+	MaxReadSize     = 250 * 1024
+	MaxReadFileSize = 200 * 1024 * 1024
+	// MaxViewOutputBytes bounds what one view call returns; the notice at the
+	// end tells the model which offset to continue from.
+	MaxViewOutputBytes = 100 * 1024
+	DefaultReadLimit   = 2000
+	MaxLineLength      = 2000
+	viewDescription    = `File viewing tool that reads and displays the contents of files with line numbers, allowing you to examine code, logs, or text data.
 
 WHEN TO USE THIS TOOL:
 - Use when you need to read the contents of a specific file
@@ -55,7 +61,7 @@ FEATURES:
 - Suggests similar file names when the requested file isn't found
 
 LIMITATIONS:
-- Maximum file size is 250KB
+- Large files are read in slices (about 100KB per call); use offset and limit to continue
 - Default reading limit is 2000 lines
 - Lines longer than 2000 characters are truncated
 - Cannot display binary files or images
@@ -150,10 +156,14 @@ func (v *viewTool) Run(ctx context.Context, call ToolCall) (ToolResponse, error)
 		return NewTextErrorResponse(fmt.Sprintf("Path is a directory, not a file: %s", filePath)), nil
 	}
 
-	// Check file size
-	if fileInfo.Size() > MaxReadSize {
-		return NewTextErrorResponse(fmt.Sprintf("File is too large (%d bytes). Maximum size is %d bytes",
-			fileInfo.Size(), MaxReadSize)), nil
+	// Big files can still be read in slices with offset/limit; only refuse
+	// files that are absurdly large or that look binary.
+	if fileInfo.Size() > MaxReadFileSize {
+		return NewTextErrorResponse(fmt.Sprintf("File is too large to read (%d bytes, limit %d bytes). Use grep to search it instead.",
+			fileInfo.Size(), MaxReadFileSize)), nil
+	}
+	if looksBinary(filePath) {
+		return NewTextErrorResponse(fmt.Sprintf("%s looks like a binary file; it cannot be shown as text.", filePath)), nil
 	}
 
 	// Set default limit if not provided
@@ -250,12 +260,14 @@ func readTextFile(filePath string, offset, limit int) (string, int, error) {
 	var lines []string
 	lineCount = offset
 
-	for scanner.Scan() && len(lines) < limit {
+	outBytes := 0
+	for len(lines) < limit && outBytes < MaxViewOutputBytes && scanner.Scan() {
 		lineCount++
 		lineText := scanner.Text()
 		if len(lineText) > MaxLineLength {
-			lineText = lineText[:MaxLineLength] + "..."
+			lineText = truncateUTF8(lineText, MaxLineLength) + "..."
 		}
+		outBytes += len(lineText) + 1
 		lines = append(lines, lineText)
 	}
 
@@ -271,6 +283,16 @@ func readTextFile(filePath string, offset, limit int) (string, int, error) {
 	return strings.Join(lines, "\n"), lineCount, nil
 }
 
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 func isImageFile(filePath string) (bool, string) {
 	ext := strings.ToLower(filepath.Ext(filePath))
 	switch ext {
@@ -282,8 +304,6 @@ func isImageFile(filePath string) (bool, string) {
 		return true, "GIF"
 	case ".bmp":
 		return true, "BMP"
-	case ".svg":
-		return true, "SVG"
 	case ".webp":
 		return true, "WebP"
 	default:
@@ -296,9 +316,23 @@ type LineScanner struct {
 }
 
 func NewLineScanner(r io.Reader) *LineScanner {
-	return &LineScanner{
-		scanner: bufio.NewScanner(r),
+	sc := bufio.NewScanner(r)
+	// The default 64KB token limit made minified/generated files unreadable
+	// ("token too long"); allow lines up to 16MB.
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	return &LineScanner{scanner: sc}
+}
+
+// looksBinary reports whether the start of the file contains NUL bytes.
+func looksBinary(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
 	}
+	defer f.Close()
+	buf := make([]byte, 8192)
+	n, _ := f.Read(buf)
+	return bytes.IndexByte(buf[:n], 0) >= 0
 }
 
 func (s *LineScanner) Scan() bool {

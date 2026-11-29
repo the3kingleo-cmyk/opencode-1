@@ -1,11 +1,11 @@
 package logging
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
-	// "path/filepath"
-	"encoding/json"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -71,7 +71,8 @@ func RecoverPanic(name string, cleanup func()) {
 
 		// Create a timestamped panic log file
 		timestamp := time.Now().Format("20060102-150405")
-		filename := fmt.Sprintf("opencode-panic-%s-%s.log", name, timestamp)
+		// Not in the current directory: that is the user's project.
+		filename := filepath.Join(os.TempDir(), fmt.Sprintf("opencode-panic-%s-%s.log", name, timestamp))
 
 		file, err := os.Create(filename)
 		if err != nil {

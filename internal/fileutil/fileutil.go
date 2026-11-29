@@ -41,12 +41,19 @@ func GetRgCmd(globPattern string) *exec.Cmd {
 		"--files",
 		"-L",
 		"--null",
+		// Dotfiles such as .github/, .env.example or .gitignore are part of
+		// the project; only VCS/tool internals are excluded (below).
+		"--hidden",
 	}
 	if globPattern != "" {
 		if !filepath.IsAbs(globPattern) && !strings.HasPrefix(globPattern, "/") {
 			globPattern = "/" + globPattern
 		}
 		rgArgs = append(rgArgs, "--glob", globPattern)
+	}
+	// Later globs win, so these exclusions come last.
+	for _, d := range alwaysIgnoredDirs {
+		rgArgs = append(rgArgs, "--glob", "!**/"+d+"/**")
 	}
 	cmd := exec.Command(rgPath, rgArgs...)
 	cmd.Dir = "."
@@ -73,40 +80,22 @@ type FileInfo struct {
 	ModTime time.Time
 }
 
+// alwaysIgnoredDirs are directories that are never useful to the agent:
+// version-control data, dependency caches and opencode's own state.
+var alwaysIgnoredDirs = []string{".git", ".hg", ".svn", ".opencode", "node_modules", "__pycache__"}
+
+// SkipHidden reports whether a path inside the project should be skipped.
+//
+// path must be relative to the directory being searched. (It used to be
+// tested as an absolute path and also treated names like "build", "bin", "tmp",
+// "logs" and every dotfile as ignorable, so a project living under
+// /home/me/build/app, or containing internal/logs, was reported as empty.)
 func SkipHidden(path string) bool {
-	// Check for hidden files (starting with a dot)
-	base := filepath.Base(path)
-	if base != "." && strings.HasPrefix(base, ".") {
-		return true
-	}
-
-	commonIgnoredDirs := map[string]bool{
-		".opencode":        true,
-		"node_modules":     true,
-		"vendor":           true,
-		"dist":             true,
-		"build":            true,
-		"target":           true,
-		".git":             true,
-		".idea":            true,
-		".vscode":          true,
-		"__pycache__":      true,
-		"bin":              true,
-		"obj":              true,
-		"out":              true,
-		"coverage":         true,
-		"tmp":              true,
-		"temp":             true,
-		"logs":             true,
-		"generated":        true,
-		"bower_components": true,
-		"jspm_packages":    true,
-	}
-
-	parts := strings.Split(path, string(os.PathSeparator))
-	for _, part := range parts {
-		if commonIgnoredDirs[part] {
-			return true
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		for _, ignored := range alwaysIgnoredDirs {
+			if part == ignored {
+				return true
+			}
 		}
 	}
 	return false
@@ -128,12 +117,7 @@ func GlobWithDoublestar(pattern, searchPath string, limit int) ([]string, bool, 
 		if err != nil {
 			return nil
 		}
-		absPath := path
-		if !strings.HasPrefix(absPath, searchPath) && searchPath != "." {
-			absPath = filepath.Join(searchPath, absPath)
-		} else if !strings.HasPrefix(absPath, "/") && searchPath == "." {
-			absPath = filepath.Join(searchPath, absPath) // Ensure relative paths are joined correctly
-		}
+		absPath := filepath.Join(searchPath, path)
 
 		matches = append(matches, FileInfo{Path: absPath, ModTime: info.ModTime()})
 		if limit > 0 && len(matches) >= limit*2 {

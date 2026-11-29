@@ -44,6 +44,7 @@ type Service interface {
 type permissionService struct {
 	*pubsub.Broker[PermissionRequest]
 
+	mu                  sync.Mutex // guards sessionPermissions and autoApproveSessions
 	sessionPermissions  []PermissionRequest
 	pendingRequests     sync.Map
 	autoApproveSessions []string
@@ -54,7 +55,9 @@ func (s *permissionService) GrantPersistant(permission PermissionRequest) {
 	if ok {
 		respCh.(chan bool) <- true
 	}
+	s.mu.Lock()
 	s.sessionPermissions = append(s.sessionPermissions, permission)
+	s.mu.Unlock()
 }
 
 func (s *permissionService) Grant(permission PermissionRequest) {
@@ -72,7 +75,13 @@ func (s *permissionService) Deny(permission PermissionRequest) {
 }
 
 func (s *permissionService) Request(opts CreatePermissionRequest) bool {
-	if slices.Contains(s.autoApproveSessions, opts.SessionID) {
+	if config.AutoApprove() {
+		return true
+	}
+	s.mu.Lock()
+	auto := slices.Contains(s.autoApproveSessions, opts.SessionID)
+	s.mu.Unlock()
+	if auto {
 		return true
 	}
 	dir := filepath.Dir(opts.Path)
@@ -89,11 +98,14 @@ func (s *permissionService) Request(opts CreatePermissionRequest) bool {
 		Params:      opts.Params,
 	}
 
+	s.mu.Lock()
 	for _, p := range s.sessionPermissions {
 		if p.ToolName == permission.ToolName && p.Action == permission.Action && p.SessionID == permission.SessionID && p.Path == permission.Path {
+			s.mu.Unlock()
 			return true
 		}
 	}
+	s.mu.Unlock()
 
 	respCh := make(chan bool, 1)
 
@@ -108,7 +120,9 @@ func (s *permissionService) Request(opts CreatePermissionRequest) bool {
 }
 
 func (s *permissionService) AutoApproveSession(sessionID string) {
+	s.mu.Lock()
 	s.autoApproveSessions = append(s.autoApproveSessions, sessionID)
+	s.mu.Unlock()
 }
 
 func NewPermissionService() Service {
