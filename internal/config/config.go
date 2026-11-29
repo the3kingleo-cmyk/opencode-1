@@ -54,6 +54,37 @@ type Agent struct {
 type Provider struct {
 	APIKey   string `json:"apiKey"`
 	Disabled bool   `json:"disabled"`
+	// BaseURL overrides the API endpoint. Used by the "local" provider
+	// (Ollama, llama.cpp, LM Studio, vLLM, ...) and by "openai" for any
+	// OpenAI-compatible server.
+	BaseURL string `json:"baseURL,omitempty"`
+	// Model is the default model name for the "local" provider.
+	Model string `json:"model,omitempty"`
+	// ContextWindow is the context size (in tokens) of the local server.
+	// 0 means auto-detect.
+	ContextWindow int64 `json:"contextWindow,omitempty"`
+	// MaxTokens caps the reply length for local models. 0 means default.
+	MaxTokens int64 `json:"maxTokens,omitempty"`
+	// Models holds per-model settings for the "local" provider, for example
+	// {"id": "qwen3:27b", "contextWindow": 32768}.
+	Models []LocalModelConfig `json:"models,omitempty"`
+	// DisableThinking asks reasoning models (Qwen3, ...) to skip their
+	// <think> phase. Faster, but usually less accurate.
+	DisableThinking bool `json:"disableThinking,omitempty"`
+	// NoOllamaNumCtx stops opencode from creating an Ollama model variant
+	// that carries the configured contextWindow (see README).
+	NoOllamaNumCtx bool `json:"noOllamaNumCtx,omitempty"`
+	// DisableTools stops opencode from sending tool definitions (for models
+	// that cannot call tools).
+	DisableTools bool `json:"disableTools,omitempty"`
+}
+
+// LocalModelConfig is the per-model configuration of the "local" provider.
+type LocalModelConfig struct {
+	ID            string `json:"id"`
+	ContextWindow int64  `json:"contextWindow,omitempty"`
+	MaxTokens     int64  `json:"maxTokens,omitempty"`
+	DisableTools  *bool  `json:"disableTools,omitempty"`
 }
 
 // Data defines storage configuration.
@@ -94,6 +125,10 @@ type Config struct {
 	TUI          TUIConfig                         `json:"tui"`
 	Shell        ShellConfig                       `json:"shell,omitempty"`
 	AutoCompact  bool                              `json:"autoCompact,omitempty"`
+	// AutoApprove skips every permission prompt (file edits, shell commands).
+	// For unattended use only: the agent can then change or delete anything
+	// your user account can. Also enabled by --yolo or OPENCODE_YOLO=1.
+	AutoApprove bool `json:"autoApprove,omitempty"`
 }
 
 // Application constants
@@ -110,6 +145,7 @@ var defaultContextPaths = []string{
 	".cursorrules",
 	".cursor/rules/",
 	"CLAUDE.md",
+	"AGENTS.md",
 	"CLAUDE.local.md",
 	"opencode.md",
 	"opencode.local.md",
@@ -148,6 +184,7 @@ func Load(workingDir string, debug bool) (*Config, error) {
 	// Load and merge local config
 	mergeLocalConfig(workingDir)
 
+	setupLocalProvider()
 	setProviderDefaults()
 
 	// Apply configuration to the struct
@@ -156,6 +193,9 @@ func Load(workingDir string, debug bool) (*Config, error) {
 	}
 
 	applyDefaultValues()
+	if v := strings.ToLower(os.Getenv("OPENCODE_YOLO")); v == "1" || v == "true" || v == "yes" {
+		cfg.AutoApprove = true
+	}
 	defaultLevel := slog.LevelInfo
 	if cfg.Debug {
 		defaultLevel = slog.LevelDebug
@@ -282,6 +322,12 @@ func setProviderDefaults() {
 		if viper.GetString("providers.copilot.apiKey") == "" {
 			viper.Set("providers.copilot.apiKey", apiKey)
 		}
+	}
+
+	// A local server that was configured explicitly (LOCAL_ENDPOINT,
+	// OLLAMA_HOST or providers.local) wins over cloud defaults.
+	if localDefaultsSet {
+		return
 	}
 
 	// Use this order to set the default models
@@ -477,7 +523,16 @@ func validateAgent(cfg *Config, name AgentName, agent Agent) error {
 	// TODO:	If a copilot model is specified, but model is not found,
 	// 		 	it might be new model. The https://api.githubcopilot.com/models
 	// 		 	endpoint should be queried to validate if the model is supported.
+	if normalized, changed := normalizeLocalModelID(agent.Model); changed {
+		logging.Info("treating unknown model name as a local model", "agent", name, "model", agent.Model, "local", normalized)
+		agent.Model = normalized
+		cfg.Agents[name] = agent
+	}
+	ensureLocalModel(agent.Model)
 	model, modelExists := models.SupportedModels[agent.Model]
+	if !modelExists && models.IsLocalModelID(agent.Model) {
+		return fmt.Errorf("local model %q is not available: %s", agent.Model, localUnavailableReason())
+	}
 	if !modelExists {
 		logging.Warn("unsupported model configured, reverting to default",
 			"agent", name,
@@ -548,22 +603,22 @@ func validateAgent(cfg *Config, name AgentName, agent Agent) error {
 			updatedAgent.MaxTokens = MaxTokensFallbackDefault
 		}
 		cfg.Agents[name] = updatedAgent
-	} else if model.ContextWindow > 0 && agent.MaxTokens > model.ContextWindow/2 {
+	} else if window := models.EffectiveContextWindow(model); window > 0 && agent.MaxTokens > window/2 {
 		// Ensure max tokens doesn't exceed half the context window (reasonable limit)
 		logging.Warn("max tokens exceeds half the context window, adjusting",
 			"agent", name,
 			"model", agent.Model,
 			"max_tokens", agent.MaxTokens,
-			"context_window", model.ContextWindow)
+			"context_window", window)
 
 		// Update the agent with adjusted max tokens
 		updatedAgent := cfg.Agents[name]
-		updatedAgent.MaxTokens = model.ContextWindow / 2
+		updatedAgent.MaxTokens = window / 2
 		cfg.Agents[name] = updatedAgent
 	}
 
 	// Validate reasoning effort for models that support reasoning
-	if model.CanReason && provider == models.ProviderOpenAI || provider == models.ProviderLocal {
+	if model.CanReason && (provider == models.ProviderOpenAI || provider == models.ProviderLocal) {
 		if agent.ReasoningEffort == "" {
 			// Set default reasoning effort for models that support it
 			logging.Info("setting default reasoning effort for model that supports reasoning",
@@ -621,7 +676,6 @@ func Validate() error {
 	// Validate providers
 	for provider, providerCfg := range cfg.Providers {
 		if providerCfg.APIKey == "" && !providerCfg.Disabled {
-			fmt.Printf("provider has no API key, marking as disabled %s", provider)
 			logging.Warn("provider has no API key, marking as disabled", "provider", provider)
 			providerCfg.Disabled = true
 			cfg.Providers[provider] = providerCfg
@@ -868,17 +922,34 @@ func Get() *Config {
 	return cfg
 }
 
+// SetAutoApprove turns permission prompts off (or on) for this run.
+func SetAutoApprove(on bool) {
+	if cfg != nil {
+		cfg.AutoApprove = on
+	}
+}
+
+// AutoApprove reports whether permission prompts are disabled.
+func AutoApprove() bool {
+	return cfg != nil && cfg.AutoApprove
+}
+
 // WorkingDirectory returns the current working directory from the configuration.
 func WorkingDirectory() string {
 	if cfg == nil {
-		panic("config not loaded")
+		// Never crash just because configuration has not been loaded
+		// (tests, helper tools): fall back to the process directory.
+		if wd, err := os.Getwd(); err == nil {
+			return wd
+		}
+		return "."
 	}
 	return cfg.WorkingDir
 }
 
 func UpdateAgentModel(agentName AgentName, modelID models.ModelID) error {
 	if cfg == nil {
-		panic("config not loaded")
+		return fmt.Errorf("config not loaded")
 	}
 
 	existingAgentCfg := cfg.Agents[agentName]
